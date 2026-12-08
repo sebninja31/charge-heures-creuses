@@ -1,0 +1,215 @@
+blueprint:
+  name: Voiture électrique - charge en heures creuses
+  description: >-
+    Lance la charge au début des heures creuses, l'arrête à la fin, la coupe si
+    la voiture se met à charger en heures pleines (sauf batterie faible ou charge
+    forcée), et la lance si on branche pendant les heures creuses.
+  domain: automation
+  source_url: https://github.com/sebninja31/charge-heures-creuses/blob/main/charge_heures_creuses.yaml
+  input:
+    capteur_charge:
+      name: Capteur « en charge »
+      selector:
+        entity:
+          filter:
+            domain: binary_sensor
+    capteur_branchee:
+      name: Capteur « branchée »
+      selector:
+        entity:
+          filter:
+            domain: binary_sensor
+    capteur_batterie:
+      name: Niveau de batterie (%)
+      selector:
+        entity:
+          filter:
+            domain: sensor
+    action_demarrer:
+      name: Action pour démarrer la charge
+      description: Appui sur un bouton, allumage d'une prise ou d'une borne...
+      selector:
+        action: {}
+    action_arreter:
+      name: Action pour arrêter la charge
+      selector:
+        action: {}
+    action_reveil:
+      name: Action pour réveiller la voiture (facultatif)
+      description: Exécutée avant chaque démarrage ou arrêt.
+      default: []
+      selector:
+        action: {}
+    delai_reveil:
+      name: Attente après le réveil (secondes)
+      default: 45
+      selector:
+        number:
+          min: 0
+          max: 300
+          unit_of_measurement: s
+    heure_debut:
+      name: Début des heures creuses
+      default: "23:30:00"
+      selector:
+        time: {}
+    heure_fin:
+      name: Fin des heures creuses
+      default: "07:30:00"
+      selector:
+        time: {}
+    heure_tolerance:
+      name: Heure à partir de laquelle ne plus couper
+      description: >-
+        Un peu avant le début des heures creuses, car certaines voitures
+        démarrent avec quelques minutes d'avance.
+      default: "23:20:00"
+      selector:
+        time: {}
+    batterie_mini:
+      name: Batterie sous laquelle la charge n'est jamais coupée (%)
+      default: 20
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    suivi_voiture:
+      name: Position de la voiture (facultatif)
+      description: Si renseignée, rien ne se passe quand la voiture n'est pas à la maison.
+      default: []
+      selector:
+        entity:
+          filter:
+            domain: [device_tracker, person]
+    charge_forcee:
+      name: Interrupteur « charge forcée » (facultatif)
+      description: Une entrée à bascule. Remise sur « off » au débranchement.
+      default: []
+      selector:
+        entity:
+          filter:
+            domain: input_boolean
+    action_notification:
+      name: Notification (facultatif)
+      description: "Le texte à envoyer est dans {{ message }}."
+      default: []
+      selector:
+        action: {}
+
+mode: queued
+max: 5
+
+variables:
+  v_charge: !input capteur_charge
+  v_batterie: !input capteur_batterie
+  v_mini: !input batterie_mini
+  v_suivi: !input suivi_voiture
+  v_forcee: !input charge_forcee
+
+triggers:
+  - trigger: time
+    at: !input heure_debut
+    id: debut
+  - trigger: time
+    at: !input heure_fin
+    id: fin
+  - trigger: state
+    entity_id: !input capteur_charge
+    to: "on"
+    for:
+      seconds: 10
+    id: charge
+  - trigger: state
+    entity_id: !input capteur_branchee
+    to: "on"
+    for:
+      minutes: 2
+    id: branchee
+  - trigger: state
+    entity_id: !input capteur_branchee
+    from: "on"
+    to: "off"
+    for:
+      minutes: 2
+    id: debranchee
+
+actions:
+  - variables:
+      forcee: "{{ v_forcee != [] and is_state(v_forcee, 'on') }}"
+      a_la_maison: "{{ v_suivi == [] or is_state(v_suivi, 'home') }}"
+  - choose:
+      # Débranchement : fin de la charge forcée
+      - conditions:
+          - condition: trigger
+            id: debranchee
+          - "{{ forcee }}"
+        sequence:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "{{ v_forcee }}"
+
+      # Début des heures creuses
+      - conditions:
+          - condition: trigger
+            id: debut
+          - "{{ a_la_maison }}"
+        sequence:
+          - sequence: !input action_reveil
+          - delay:
+              seconds: !input delai_reveil
+          - sequence: !input action_demarrer
+          - variables:
+              message: Début des heures creuses, charge lancée.
+          - sequence: !input action_notification
+
+      # Fin des heures creuses
+      - conditions:
+          - condition: trigger
+            id: fin
+          - "{{ a_la_maison and not forcee }}"
+        sequence:
+          - sequence: !input action_reveil
+          - delay:
+              seconds: !input delai_reveil
+          - sequence: !input action_arreter
+          - variables:
+              message: Fin des heures creuses, charge arrêtée.
+          - sequence: !input action_notification
+
+      # Charge démarrée en heures pleines
+      - conditions:
+          - condition: trigger
+            id: charge
+          - condition: not
+            conditions:
+              - condition: time
+                after: !input heure_tolerance
+                before: !input heure_fin
+          - "{{ a_la_maison and not forcee }}"
+          - "{{ states(v_batterie) | float(0) >= v_mini }}"
+        sequence:
+          - sequence: !input action_reveil
+          - delay:
+              seconds: !input delai_reveil
+          - sequence: !input action_arreter
+          - variables:
+              message: Charge en heures pleines coupée.
+          - sequence: !input action_notification
+
+      # Branchement pendant les heures creuses
+      - conditions:
+          - condition: trigger
+            id: branchee
+          - condition: time
+            after: !input heure_debut
+            before: !input heure_fin
+          - "{{ a_la_maison and is_state(v_charge, 'off') }}"
+        sequence:
+          - sequence: !input action_reveil
+          - delay:
+              seconds: !input delai_reveil
+          - sequence: !input action_demarrer
+          - variables:
+              message: Voiture branchée en heures creuses, charge lancée.
+          - sequence: !input action_notification
